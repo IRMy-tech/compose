@@ -159,7 +159,7 @@ services:
   # Applies the database migrations and exits; every backend waits for it. Runs
   # again on every `docker compose up`, a no-op when nothing is pending.
   db-migrator:
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/migrator:${DB_MIGRATOR_TAG:-1.8.0-202611111008-M-1c8163f7}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/migrator:${DB_MIGRATOR_TAG:-1.11.0-202611181220-M-132b75ae}
     restart: "no"
     environment:
       CONFIG_LOCATION: /etc/irmy/global_config.yaml
@@ -189,19 +189,19 @@ services:
 
   application-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/application_management:${APPLICATION_MANAGEMENT_TAG:-5.16.0-202611111037-M-cf7e851c}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/application_management:${APPLICATION_MANAGEMENT_TAG:-5.16.1-202611132051-M-1cfecb65}
     volumes:
       - secrets-application-management:/etc/irmy/secrets:ro
 
   connection-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/connectionmanager:${CONNECTION_MANAGEMENT_TAG:-3.0.4-202611111041-M-3560be33}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/connectionmanager:${CONNECTION_MANAGEMENT_TAG:-3.2.0-202611171344-M-57e1f8e2}
     volumes:
       - secrets-connection-management:/etc/irmy/secrets:ro
 
   incident-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/incident_management:${INCIDENT_MANAGEMENT_TAG:-5.8.2-202611111032-M-82da1ffc}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/incident_management:${INCIDENT_MANAGEMENT_TAG:-5.8.3-202611132051-M-e10d7d36}
     volumes:
       - secrets-incident-management:/etc/irmy/secrets:ro
 
@@ -209,7 +209,7 @@ services:
   # callback URLs from it.
   plugin-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/plugin_management:${PLUGIN_MANAGEMENT_TAG:-6.2.0-202611111037-M-841b5979}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/plugin_management:${PLUGIN_MANAGEMENT_TAG:-7.1.0-202611182100-M-0b5cd672}
     environment:
       <<: *backend-env
       PLUGINS_URL: ${EXTERNAL_PROTOCOL:-http}://${PLUGINS_HOST:-localhost:${PORT_PLUGINS:-8082}}
@@ -218,13 +218,13 @@ services:
 
   analytics:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/analytics:${ANALYTICS_TAG:-1.2.2-202611091723-M-8c8b3e2a}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/analytics:${ANALYTICS_TAG:-1.2.3-202611132053-M-c89a6721}
     volumes:
       - secrets-analytics:/etc/irmy/secrets:ro
 
   audit-log:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/audit_log:${AUDIT_LOG_TAG:-0.6.3-202611111037-M-f2c09e6f}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/audit_log:${AUDIT_LOG_TAG:-0.6.5-202611182049-M-a5be6a9a}
     volumes:
       - secrets-audit-log:/etc/irmy/secrets:ro
 
@@ -236,7 +236,7 @@ services:
 
   alert-listener:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/alert_listener:${ALERT_LISTENER_TAG:-2.1.6-202611111037-M-a633b43e}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/alert_listener:${ALERT_LISTENER_TAG:-2.2.1-202611132046-M-4edb8090}
     volumes:
       - secrets-alert-listener:/etc/irmy/secrets:ro
 
@@ -244,7 +244,7 @@ services:
   # reads its own config file plus the UI's, whose prefixPath lists the backends.
   # It reaches the backends directly, not through the proxy.
   api:
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/api:${API_TAG:-0.5.0-202611031759-M-ff83013d}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/api:${API_TAG:-0.6.1-202611182006-M-fba5fa0f}
     restart: unless-stopped
     environment:
       APP_PORT: "80"
@@ -273,7 +273,7 @@ services:
   # Frontend and edge
   # ==========================================================================
   ui:
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/client-app:${UI_TAG:-0.1.14-202611111507-D-92e90ef0}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/client-app:${UI_TAG:-0.1.17-202611181233-D-f723e49c}
     restart: unless-stopped
     configs:
       - source: ui_config
