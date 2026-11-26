@@ -26,7 +26,7 @@ x-backend: &backend
     CONFIG_LOCATION: /etc/irmy/global_config.yaml
     SECRETS_LOCATION: /etc/irmy/secrets
     LOG_LEVEL: ${LOG_LEVEL:-INFO}
-    PLATFORM_VERSION: ${IRMY_VERSION:-0.1.0}
+    PLATFORM_VERSION: ${IRMY_VERSION:-0.7.4}
     # Not needed once Docker Desktop is up to date; see README, "Exit code 132".
     OPENSSL_armcap: "0"
   configs:
@@ -159,13 +159,13 @@ services:
   # Applies the database migrations and exits; every backend waits for it. Runs
   # again on every `docker compose up`, a no-op when nothing is pending.
   db-migrator:
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/migrator:${DB_MIGRATOR_TAG:-1.11.0-202611181220-M-132b75ae}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/migrator:${DB_MIGRATOR_TAG:-1.0.0-202611242342-M-26723706}
     restart: "no"
     environment:
       CONFIG_LOCATION: /etc/irmy/global_config.yaml
       SECRETS_LOCATION: /etc/irmy/secrets
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      PLATFORM_VERSION: ${IRMY_VERSION:-0.1.0}
+      PLATFORM_VERSION: ${IRMY_VERSION:-0.7.4}
     configs:
       - source: global_config
         target: /etc/irmy/global_config.yaml
@@ -183,25 +183,25 @@ services:
   # ==========================================================================
   user-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/usermanagement:${USER_MANAGEMENT_TAG:-0.0.9-202611102009-M-c3d8652d}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/usermanagement:${USER_MANAGEMENT_TAG:-1.0.0-202611242341-M-80204d93}
     volumes:
       - secrets-user-management:/etc/irmy/secrets:ro
 
   application-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/application_management:${APPLICATION_MANAGEMENT_TAG:-5.16.1-202611132051-M-1cfecb65}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/application_management:${APPLICATION_MANAGEMENT_TAG:-1.0.0-202611242353-M-8b914d16}
     volumes:
       - secrets-application-management:/etc/irmy/secrets:ro
 
   connection-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/connectionmanager:${CONNECTION_MANAGEMENT_TAG:-3.2.0-202611171344-M-57e1f8e2}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/connectionmanager:${CONNECTION_MANAGEMENT_TAG:-1.0.0-202611242353-M-bcc356df}
     volumes:
       - secrets-connection-management:/etc/irmy/secrets:ro
 
   incident-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/incident_management:${INCIDENT_MANAGEMENT_TAG:-5.8.3-202611132051-M-e10d7d36}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/incident_management:${INCIDENT_MANAGEMENT_TAG:-1.0.0-202611242354-M-a6a1d846}
     volumes:
       - secrets-incident-management:/etc/irmy/secrets:ro
 
@@ -209,7 +209,7 @@ services:
   # callback URLs from it.
   plugin-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/plugin_management:${PLUGIN_MANAGEMENT_TAG:-7.1.0-202611182100-M-0b5cd672}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/plugin_management:${PLUGIN_MANAGEMENT_TAG:-1.0.0-202611242336-M-e4120a33}
     environment:
       <<: *backend-env
       PLUGINS_URL: ${EXTERNAL_PROTOCOL:-http}://${PLUGINS_HOST:-localhost:${PORT_PLUGINS:-8082}}
@@ -218,25 +218,25 @@ services:
 
   analytics:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/analytics:${ANALYTICS_TAG:-1.2.3-202611132053-M-c89a6721}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/analytics:${ANALYTICS_TAG:-1.0.0-202611242359-M-93dc9356}
     volumes:
       - secrets-analytics:/etc/irmy/secrets:ro
 
   audit-log:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/audit_log:${AUDIT_LOG_TAG:-0.6.5-202611182049-M-a5be6a9a}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/audit_log:${AUDIT_LOG_TAG:-1.0.0-202611242353-M-5441c013}
     volumes:
       - secrets-audit-log:/etc/irmy/secrets:ro
 
   scheduler:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/scheduler:${SCHEDULER_TAG:-0.1.3-202610281957-M-282fd90d}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/scheduler:${SCHEDULER_TAG:-1.0.0-202611242341-M-3519f001}
     volumes:
       - secrets-scheduler:/etc/irmy/secrets:ro
 
   alert-listener:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/alert_listener:${ALERT_LISTENER_TAG:-2.2.1-202611132046-M-4edb8090}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/alert_listener:${ALERT_LISTENER_TAG:-1.0.0-202611242355-M-bbd56e80}
     volumes:
       - secrets-alert-listener:/etc/irmy/secrets:ro
 
@@ -244,13 +244,13 @@ services:
   # reads its own config file plus the UI's, whose prefixPath lists the backends.
   # It reaches the backends directly, not through the proxy.
   api:
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/api:${API_TAG:-0.6.1-202611182006-M-fba5fa0f}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/api:${API_TAG:-1.0.0-202611242359-M-72f4f509}
     restart: unless-stopped
     environment:
       APP_PORT: "80"
       CONFIG_LOCATION: /etc/irmy/api_config.yaml
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      PLATFORM_VERSION: ${IRMY_VERSION:-0.1.0}
+      PLATFORM_VERSION: ${IRMY_VERSION:-0.7.4}
       OPENSSL_armcap: "0"
       # Only the bundled proxy container can reach api, so its X-Forwarded-*
       # headers are the ones to trust.
@@ -273,7 +273,7 @@ services:
   # Frontend and edge
   # ==========================================================================
   ui:
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/client-app:${UI_TAG:-0.1.17-202611181233-D-f723e49c}
+    image: ${IRMY_REGISTRY:-docker.io/irmy}/client-app:${UI_TAG:-1.0.0-202611250004-M-699042fe}
     restart: unless-stopped
     configs:
       - source: ui_config
