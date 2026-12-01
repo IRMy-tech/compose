@@ -8,8 +8,12 @@
 # For anything beyond trying IRMy out, use the Helm chart (../helm) with your
 # own PostgreSQL and RabbitMQ. See README.md.
 #
-# Mirrors the Helm chart: same services, same config keys, same secrets per
-# service. Settings live in .env (copy .env.example); nothing here needs editing.
+# Mirrors the Helm chart: same services, same images, same config keys, same
+# secrets per service. Settings live in .env (copy .env.example); nothing here
+# needs editing.
+#
+# Image versions are part of this file, as they are part of the chart: one
+# tested set. Only the registry is a setting (IRMY_REGISTRY, for a mirror).
 #
 # Needs Docker Compose 2.23.1+.
 # =============================================================================
@@ -17,21 +21,304 @@
 name: irmy
 
 # ----------------------------------------------------------------------------
+# Config files, rendered from .env by Compose. `$$` is a literal `$`.
+#
+# Compose does not compare the content of `configs` when it decides what to
+# recreate, so each service also carries the content it reads as a label
+# (tech.irmy.config.*): a change in it — a setting in .env, a new release —
+# changes the label, and `docker compose up -d` recreates the service.
+# Defined before the services, which refer to it (YAML anchors).
+# ----------------------------------------------------------------------------
+configs:
+  secrets_init_script:
+    file: ./secrets-init.sh
+
+  # The chart's shared/configmap.yaml (irmy.globalConfig).
+  global_config:
+    content: &global-config |
+      version: 1
+      irmyHost: "${APP_HOST:-localhost:${PORT_APP:-8080}}"
+      irmyProtocol: ${EXTERNAL_PROTOCOL:-http}
+      postgreSQLHost: ${POSTGRES_HOST:-postgres}
+      postgreSQLPort: ${POSTGRES_PORT:-5432}
+      postgreSQLDatabaseName: ${POSTGRES_DB:-irmy}
+      postgreSQLSchemaName: ${POSTGRES_SCHEMA:-public}
+      rabbitmqHost: ${RABBITMQ_HOST:-rabbitmq}
+      rabbitmqPort: ${RABBITMQ_PORT:-5672}
+      rabbitmqVHost: "${RABBITMQ_VHOST:-irmy}"
+      rabbitmqExchangeName: ${RABBITMQ_EXCHANGE_NAME:-irmy}
+      redisHost: ${REDIS_HOST:-redis}
+      redisPort: ${REDIS_PORT:-6379}
+      garbageCollection:
+        enabled: ${GARBAGE_COLLECTION_ENABLED:-false}
+        schedule: "${GARBAGE_COLLECTION_SCHEDULE:-0 3 * * *}"
+        batchSize: ${GARBAGE_COLLECTION_BATCH_SIZE:-5000}
+        maxDurationMinutes: ${GARBAGE_COLLECTION_MAX_DURATION_MINUTES:-20}
+        retentionMonths:
+          alerts: ${GARBAGE_COLLECTION_ALERTS_MONTHS:-12}
+          incidents: ${GARBAGE_COLLECTION_INCIDENTS_MONTHS:-24}
+          auditLog: ${GARBAGE_COLLECTION_AUDIT_LOG_MONTHS:-36}
+          onCall: ${GARBAGE_COLLECTION_ON_CALL_MONTHS:-12}
+
+  # The chart's ui/configmap.yaml. prefixPath must match the proxy's routes
+  # (the chart's irmy.routes). alertsHost / pluginsHost: where webhooks and
+  # plugin callbacks are reached — their own *_HOST, else the app host;
+  # alertsUrl / pluginsUrl: their full base URLs, paths included. The UI only
+  # shows them for copying.
+  ui_config:
+    content: &ui-config |
+      externalAccess:
+        protocol: "${EXTERNAL_PROTOCOL:-http}"
+        appHost: "${APP_HOST:-localhost:${PORT_APP:-8080}}"
+        alertsHost: "${ALERTS_HOST:-${APP_HOST:-localhost:${PORT_APP:-8080}}}"
+        pluginsHost: "${PLUGINS_HOST:-${APP_HOST:-localhost:${PORT_APP:-8080}}}"
+        alertsUrl: "${EXTERNAL_PROTOCOL:-http}://${ALERTS_HOST:-${APP_HOST:-localhost:${PORT_APP:-8080}}/alert_listener}"
+        pluginsUrl: "${EXTERNAL_PROTOCOL:-http}://${PLUGINS_HOST:-${APP_HOST:-localhost:${PORT_APP:-8080}}}"
+      prefixPath:
+        - name: user_management
+          value: "/user_management"
+        - name: application_management
+          value: "/application_management"
+        - name: connection_management
+          value: "/connection_management"
+        - name: incident_management
+          value: "/incident_management"
+        - name: plugin_management
+          value: "/plugin_management"
+        - name: analytics
+          value: "/analytics"
+        - name: audit_log
+          value: "/audit_log"
+
+  # The chart's api/configmap.yaml. {service} is the prefixPath name in
+  # kebab-case, i.e. the compose service name. The rest comes from the
+  # environment (MCP_*, FORWARDED_ALLOW_IPS).
+  api_config:
+    content: &api-config |
+      version: 1
+      uiConfigLocation: /etc/irmy/ui/config.yaml
+      upstreamUrlTemplate: "http://{service}:8080"
+
+  # The headers every proxied location sends, included in each of them: a
+  # location with any proxy_set_header of its own inherits none from the server.
+  proxy_headers:
+    content: &proxy-headers |
+      proxy_set_header Host $$host;
+      proxy_set_header X-Real-IP $$remote_addr;
+      proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $$forwarded_proto;
+
+  # The chart's proxy/configmap.yaml. Everything is served on the app port, each
+  # part under its own path; a part whose *_HOST is set is served on its own
+  # port instead, and answers 404 on the app port — like a part with a host of
+  # its own in the chart.
+  # Nothing rewrites paths: every backend serves under its own prefix.
+  # Docker's embedded DNS is 127.0.0.11; upstreams resolve per request, so nginx
+  # starts even while a backend does not exist yet.
+  proxy_conf:
+    content: &proxy-conf |
+      map $$http_upgrade $$connection_upgrade {
+          default upgrade;
+          ''      close;
+      }
+
+      # The scheme the client used: the X-Forwarded-Proto of a reverse proxy in
+      # front when it sends one (TLS usually ends there), else this hop's own.
+      map $$http_x_forwarded_proto $$forwarded_proto {
+          default $$http_x_forwarded_proto;
+          ''      $$scheme;
+      }
+
+      # Non-empty = the part has a port of its own (its *_HOST is set in .env).
+      map $$host $$alerts_own  { default "${ALERTS_HOST:-}"; }
+      map $$host $$plugins_own { default "${PLUGINS_HOST:-}"; }
+      map $$host $$api_own     { default "${API_HOST:-}"; }
+
+      # --- app: the UI, its backends and every part without a port of its own -
+      server {
+          listen 8080;
+          client_max_body_size 10m;
+          resolver 127.0.0.11 valid=10s;
+          resolver_timeout 5s;
+          proxy_read_timeout 30s;
+          proxy_send_timeout 30s;
+
+          # The proxy's own health, for its healthcheck: independent of the UI.
+          location = /healthz {
+              access_log off;
+              default_type text/plain;
+              return 200 "ok\n";
+          }
+
+          location /user_management/ {
+              set $$upstream http://user-management:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_set_header X-Forwarded-Prefix /user_management;
+              proxy_pass $$upstream;
+          }
+          location /application_management/ {
+              set $$upstream http://application-management:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_set_header X-Forwarded-Prefix /application_management;
+              proxy_pass $$upstream;
+          }
+          location /connection_management/ {
+              set $$upstream http://connection-management:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_set_header X-Forwarded-Prefix /connection_management;
+              proxy_pass $$upstream;
+          }
+          location /incident_management/ {
+              set $$upstream http://incident-management:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_set_header X-Forwarded-Prefix /incident_management;
+              proxy_pass $$upstream;
+          }
+          location /plugin_management/ {
+              set $$upstream http://plugin-management:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_set_header X-Forwarded-Prefix /plugin_management;
+              proxy_pass $$upstream;
+          }
+          location /analytics/ {
+              set $$upstream http://analytics:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_set_header X-Forwarded-Prefix /analytics;
+              proxy_pass $$upstream;
+          }
+          location /audit_log/ {
+              set $$upstream http://audit-log:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_set_header X-Forwarded-Prefix /audit_log;
+              proxy_pass $$upstream;
+          }
+
+          # Webhooks: /alert_listener/alerts/<connection id>
+          location /alert_listener/ {
+              if ($$alerts_own) {
+                  return 404;
+              }
+              set $$upstream http://alert-listener:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_set_header X-Forwarded-Prefix /alert_listener;
+              proxy_pass $$upstream;
+          }
+
+          # Third-party callbacks to plugins. The response is whatever the plugin
+          # returns, on the UI's origin: sandboxed, so a plugin page can run no
+          # script that could read the UI's session.
+          location /api/interface/ {
+              if ($$plugins_own) {
+                  return 404;
+              }
+              set $$upstream http://plugin-management:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              add_header Content-Security-Policy "sandbox" always;
+              add_header X-Content-Type-Options "nosniff" always;
+              proxy_pass $$upstream;
+          }
+
+          # The service-account API and MCP (api serves under /public-api itself).
+          location /public-api/ {
+              if ($$api_own) {
+                  return 404;
+              }
+              set $$upstream http://api:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_pass $$upstream;
+          }
+
+          # UI — catch-all, must stay last
+          location / {
+              set $$upstream http://ui:3000;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_http_version 1.1;
+              proxy_set_header Upgrade $$http_upgrade;
+              proxy_set_header Connection $$connection_upgrade;
+              proxy_pass $$upstream;
+          }
+      }
+
+      # --- alerts: webhooks, when ALERTS_HOST is set --------------------------
+      server {
+          listen 8081;
+          client_max_body_size 10m;
+          resolver 127.0.0.11 valid=10s;
+          resolver_timeout 5s;
+          proxy_read_timeout 30s;
+          proxy_send_timeout 30s;
+
+          location / {
+              if ($$alerts_own = "") {
+                  return 404;
+              }
+              set $$upstream http://alert-listener:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_pass $$upstream;
+          }
+      }
+
+      # --- plugins: third-party callbacks, when PLUGINS_HOST is set. Only the
+      # inbound path is published; the plugin admin API stays on the app port.
+      server {
+          listen 8082;
+          client_max_body_size 10m;
+          resolver 127.0.0.11 valid=10s;
+          resolver_timeout 5s;
+          proxy_read_timeout 30s;
+          proxy_send_timeout 30s;
+
+          location /api/interface/ {
+              if ($$plugins_own = "") {
+                  return 404;
+              }
+              set $$upstream http://plugin-management:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_pass $$upstream;
+          }
+          location / {
+              return 404;
+          }
+      }
+
+      # --- api: service accounts and /mcp, when API_HOST is set ---------------
+      server {
+          listen 8083;
+          client_max_body_size 10m;
+          resolver 127.0.0.11 valid=10s;
+          resolver_timeout 5s;
+          proxy_read_timeout 30s;
+          proxy_send_timeout 30s;
+
+          location / {
+              if ($$api_own = "") {
+                  return 404;
+              }
+              set $$upstream http://api:8080;
+              include /etc/nginx/irmy/proxy_headers.conf;
+              proxy_pass $$upstream;
+          }
+      }
+
+# ----------------------------------------------------------------------------
 # Shared by every backend (the chart's irmy.backendDeployment)
 # ----------------------------------------------------------------------------
 x-backend: &backend
   restart: unless-stopped
   environment: &backend-env
-    APP_PORT: "80"
+    APP_PORT: "8080"
     CONFIG_LOCATION: /etc/irmy/global_config.yaml
     SECRETS_LOCATION: /etc/irmy/secrets
     LOG_LEVEL: ${LOG_LEVEL:-INFO}
-    PLATFORM_VERSION: ${IRMY_VERSION:-0.7.4}
+    # The platform release these images make up (the chart's appVersion).
+    PLATFORM_VERSION: "1.0.0"
     # Not needed once Docker Desktop is up to date; see README, "Exit code 132".
     OPENSSL_armcap: "0"
   configs:
     - source: global_config
       target: /etc/irmy/global_config.yaml
+  labels:
+    tech.irmy.config.global: *global-config
   # The migrator is the gate (it waits for the bundled PostgreSQL itself, and
   # for secrets-init). RabbitMQ and Redis are bundled only when their profile is
   # on; `required: false` makes the dependency vanish otherwise.
@@ -106,16 +393,17 @@ services:
       retries: 20
       start_period: 20s
 
-  # No authentication, like the chart's bundled Redis.
+  # Valkey (Redis-compatible), the chart's bundled cache: same image, no
+  # authentication. Called redis everywhere, like in the chart.
   redis:
     profiles: [redis]
-    image: redis:7.4-alpine
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/valkey:9.2.1-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["valkey-server", "--appendonly", "yes"]
     volumes:
       - redis-data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "valkey-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -126,8 +414,10 @@ services:
   # Creates the secrets (JWT keys, HMAC, encryption key, bundled passwords)
   # once, into the `secrets-*` volumes. See secrets-init.sh.
   secrets-init:
-    image: alpine/openssl:latest
-    entrypoint: ["sh", "/secrets-init.sh"]
+    image: alpine/openssl:3.5.9
+    # Carriage returns are dropped first: a checkout with CRLF line endings
+    # (Git for Windows, an editor) would otherwise be a syntax error for sh.
+    entrypoint: ["sh", "-c", "tr -d '\\r' < /secrets-init.sh | sh -s"]
     restart: "no"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-irmy}
@@ -159,16 +449,18 @@ services:
   # Applies the database migrations and exits; every backend waits for it. Runs
   # again on every `docker compose up`, a no-op when nothing is pending.
   db-migrator:
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/migrator:${DB_MIGRATOR_TAG:-1.0.0-202611242342-M-26723706}
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/migrator:1.0.0
     restart: "no"
     environment:
       CONFIG_LOCATION: /etc/irmy/global_config.yaml
       SECRETS_LOCATION: /etc/irmy/secrets
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      PLATFORM_VERSION: ${IRMY_VERSION:-0.7.4}
+      PLATFORM_VERSION: "1.0.0"
     configs:
       - source: global_config
         target: /etc/irmy/global_config.yaml
+    labels:
+      tech.irmy.config.global: *global-config
     volumes:
       - secrets-db-migrator:/etc/irmy/secrets:ro
     depends_on:
@@ -183,74 +475,76 @@ services:
   # ==========================================================================
   user-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/usermanagement:${USER_MANAGEMENT_TAG:-1.0.0-202611242341-M-80204d93}
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/usermanagement:1.0.0
     volumes:
       - secrets-user-management:/etc/irmy/secrets:ro
 
   application-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/application_management:${APPLICATION_MANAGEMENT_TAG:-1.0.0-202611242353-M-8b914d16}
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/application_management:1.0.0
     volumes:
       - secrets-application-management:/etc/irmy/secrets:ro
 
   connection-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/connectionmanager:${CONNECTION_MANAGEMENT_TAG:-1.0.0-202611242353-M-bcc356df}
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/connectionmanager:1.0.0
     volumes:
       - secrets-connection-management:/etc/irmy/secrets:ro
 
   incident-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/incident_management:${INCIDENT_MANAGEMENT_TAG:-1.0.0-202611242354-M-a6a1d846}
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/incident_management:1.0.0
     volumes:
       - secrets-incident-management:/etc/irmy/secrets:ro
 
   # PLUGINS_URL: where third parties call plugins back; plugin-management builds
-  # callback URLs from it.
+  # callback URLs from it (+ /api/interface/...): PLUGINS_HOST when the
+  # callbacks have a port of their own, else the app host.
   plugin-management:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/plugin_management:${PLUGIN_MANAGEMENT_TAG:-1.0.0-202611242336-M-e4120a33}
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/plugin_management:1.0.0
     environment:
       <<: *backend-env
-      PLUGINS_URL: ${EXTERNAL_PROTOCOL:-http}://${PLUGINS_HOST:-localhost:${PORT_PLUGINS:-8082}}
+      PLUGINS_URL: ${EXTERNAL_PROTOCOL:-http}://${PLUGINS_HOST:-${APP_HOST:-localhost:${PORT_APP:-8080}}}
     volumes:
       - secrets-plugin-management:/etc/irmy/secrets:ro
 
   analytics:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/analytics:${ANALYTICS_TAG:-1.0.0-202611242359-M-93dc9356}
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/analytics:1.0.0
     volumes:
       - secrets-analytics:/etc/irmy/secrets:ro
 
   audit-log:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/audit_log:${AUDIT_LOG_TAG:-1.0.0-202611242353-M-5441c013}
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/audit_log:1.0.0
     volumes:
       - secrets-audit-log:/etc/irmy/secrets:ro
 
   scheduler:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/scheduler:${SCHEDULER_TAG:-1.0.0-202611242341-M-3519f001}
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/scheduler:1.0.0
     volumes:
       - secrets-scheduler:/etc/irmy/secrets:ro
 
   alert-listener:
     <<: *backend
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/alert_listener:${ALERT_LISTENER_TAG:-1.0.0-202611242355-M-bbd56e80}
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/alert_listener:1.0.0
     volumes:
       - secrets-alert-listener:/etc/irmy/secrets:ro
 
   # Service-account gateway (+ optional MCP server). Holds no credentials and
   # reads its own config file plus the UI's, whose prefixPath lists the backends.
-  # It reaches the backends directly, not through the proxy.
+  # It reaches the backends directly, not through the proxy. It serves under
+  # /public-api itself; on a port of its own the paths without it work too.
   api:
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/api:${API_TAG:-1.0.0-202611242359-M-72f4f509}
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/api:1.0.0
     restart: unless-stopped
     environment:
-      APP_PORT: "80"
+      APP_PORT: "8080"
       CONFIG_LOCATION: /etc/irmy/api_config.yaml
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      PLATFORM_VERSION: ${IRMY_VERSION:-0.7.4}
+      PLATFORM_VERSION: "1.0.0"
       OPENSSL_armcap: "0"
       # Only the bundled proxy container can reach api, so its X-Forwarded-*
       # headers are the ones to trust.
@@ -266,6 +560,9 @@ services:
         target: /etc/irmy/api_config.yaml
       - source: ui_config
         target: /etc/irmy/ui/config.yaml
+    labels:
+      tech.irmy.config.api: *api-config
+      tech.irmy.config.ui: *ui-config
     depends_on:
       - user-management
 
@@ -273,21 +570,35 @@ services:
   # Frontend and edge
   # ==========================================================================
   ui:
-    image: ${IRMY_REGISTRY:-docker.io/irmy}/client-app:${UI_TAG:-1.0.0-202611250004-M-699042fe}
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/client-app:1.0.0
     restart: unless-stopped
     configs:
       - source: ui_config
         target: /app/config.yaml
+    labels:
+      tech.irmy.config.ui: *ui-config
 
-  # nginx: the app (UI + every backend under its prefix) and, on their own
-  # ports, the three endpoints that bypass it in the chart — webhooks, plugin
-  # callbacks, api. These are the only published ports.
+  # nginx, the chart's proxy: everything on the app port, each part under its
+  # own path. Webhooks, plugin callbacks and the service-account API can each
+  # be given a port of their own instead (ALERTS_HOST, PLUGINS_HOST, API_HOST),
+  # like a part with a host of its own in the chart. These are the only
+  # published ports; a part's port answers 404 until its *_HOST is set.
   proxy:
-    image: nginxinc/nginx-unprivileged:1.27-alpine
+    image: ${IRMY_REGISTRY:-ghcr.io/irmy-tech}/nginx-unprivileged:1.30.8-alpine
     restart: unless-stopped
     configs:
       - source: proxy_conf
         target: /etc/nginx/conf.d/default.conf
+      - source: proxy_headers
+        target: /etc/nginx/irmy/proxy_headers.conf
+    labels:
+      tech.irmy.config.proxy: *proxy-conf
+      tech.irmy.config.proxy-headers: *proxy-headers
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PORT_APP:-8080}:8080"
       - "${BIND_ADDRESS:-127.0.0.1}:${PORT_ALERTS:-8081}:8081"
@@ -315,210 +626,3 @@ volumes:
   postgres-data:
   rabbitmq-data:
   redis-data:
-
-# ----------------------------------------------------------------------------
-# Config files, rendered from .env by Compose. `$$` is a literal `$`.
-# ----------------------------------------------------------------------------
-configs:
-  secrets_init_script:
-    file: ./secrets-init.sh
-
-  # The chart's shared/configmap.yaml (irmy.globalConfig).
-  global_config:
-    content: |
-      version: 1
-      irmyHost: "${APP_HOST:-localhost:${PORT_APP:-8080}}"
-      irmyProtocol: ${EXTERNAL_PROTOCOL:-http}
-      postgreSQLHost: ${POSTGRES_HOST:-postgres}
-      postgreSQLPort: ${POSTGRES_PORT:-5432}
-      postgreSQLDatabaseName: ${POSTGRES_DB:-irmy}
-      postgreSQLSchemaName: ${POSTGRES_SCHEMA:-public}
-      rabbitmqHost: ${RABBITMQ_HOST:-rabbitmq}
-      rabbitmqPort: ${RABBITMQ_PORT:-5672}
-      rabbitmqVHost: "${RABBITMQ_VHOST:-irmy}"
-      rabbitmqExchangeName: ${RABBITMQ_EXCHANGE_NAME:-irmy}
-      redisHost: ${REDIS_HOST:-redis}
-      redisPort: ${REDIS_PORT:-6379}
-      garbageCollection:
-        enabled: ${GARBAGE_COLLECTION_ENABLED:-false}
-        schedule: "${GARBAGE_COLLECTION_SCHEDULE:-0 3 * * *}"
-        batchSize: ${GARBAGE_COLLECTION_BATCH_SIZE:-5000}
-        maxDurationMinutes: ${GARBAGE_COLLECTION_MAX_DURATION_MINUTES:-20}
-        retentionMonths:
-          alerts: ${GARBAGE_COLLECTION_ALERTS_MONTHS:-12}
-          incidents: ${GARBAGE_COLLECTION_INCIDENTS_MONTHS:-24}
-          auditLog: ${GARBAGE_COLLECTION_AUDIT_LOG_MONTHS:-36}
-          onCall: ${GARBAGE_COLLECTION_ON_CALL_MONTHS:-12}
-
-  # The chart's ui/configmap.yaml. prefixPath must match the proxy's routes.
-  ui_config:
-    content: |
-      externalAccess:
-        protocol: ${EXTERNAL_PROTOCOL:-http}
-        appHost: "${APP_HOST:-localhost:${PORT_APP:-8080}}"
-        alertsHost: "${ALERTS_HOST:-localhost:${PORT_ALERTS:-8081}}"
-        pluginsHost: "${PLUGINS_HOST:-localhost:${PORT_PLUGINS:-8082}}"
-      prefixPath:
-        - name: user_management
-          value: "/user_management"
-        - name: application_management
-          value: "/application_management"
-        - name: connection_management
-          value: "/connection_management"
-        - name: audit_log
-          value: "/audit_log"
-        - name: incident_management
-          value: "/incident_management"
-        - name: plugin_management
-          value: "/plugin_management"
-        - name: analytics
-          value: "/analytics"
-        - name: scheduler
-          value: "/scheduler"
-
-  # The chart's api/configmap.yaml. {service} is the prefixPath name in
-  # kebab-case, i.e. the compose service name. The rest comes from the
-  # environment (MCP_*, FORWARDED_ALLOW_IPS).
-  api_config:
-    content: |
-      version: 1
-      uiConfigLocation: /etc/irmy/ui/config.yaml
-      upstreamUrlTemplate: "http://{service}:80"
-
-  # The chart's proxy/configmap.yaml, plus one server per bypassing endpoint.
-  # Nothing rewrites paths: every backend serves under its own prefix.
-  # Docker's embedded DNS is 127.0.0.11; upstreams resolve per request, so nginx
-  # starts even while a backend does not exist yet.
-  proxy_conf:
-    content: |
-      map $$http_upgrade $$connection_upgrade {
-          default upgrade;
-          ''      close;
-      }
-
-      # --- app: UI and every backend under its prefix -------------------------
-      server {
-          listen 8080;
-          client_max_body_size 10m;
-          resolver 127.0.0.11 valid=10s;
-          resolver_timeout 5s;
-
-          proxy_set_header Host $$host;
-          proxy_set_header X-Real-IP $$remote_addr;
-          proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $$scheme;
-          proxy_set_header X-Auth-Client $$http_x_auth_client;
-          proxy_set_header Authorization $$http_authorization;
-          proxy_read_timeout 30s;
-          proxy_send_timeout 30s;
-
-          location /user_management/ {
-              set $$upstream http://user-management:80;
-              proxy_set_header X-Forwarded-Prefix /user_management;
-              proxy_pass $$upstream;
-          }
-          location /connection_management/ {
-              set $$upstream http://connection-management:80;
-              proxy_set_header X-Forwarded-Prefix /connection_management;
-              proxy_pass $$upstream;
-          }
-          location /application_management/ {
-              set $$upstream http://application-management:80;
-              proxy_set_header X-Forwarded-Prefix /application_management;
-              proxy_pass $$upstream;
-          }
-          location /incident_management/ {
-              set $$upstream http://incident-management:80;
-              proxy_set_header X-Forwarded-Prefix /incident_management;
-              proxy_pass $$upstream;
-          }
-          location /plugin_management/ {
-              set $$upstream http://plugin-management:80;
-              proxy_set_header X-Forwarded-Prefix /plugin_management;
-              proxy_pass $$upstream;
-          }
-          location /analytics/ {
-              set $$upstream http://analytics:80;
-              proxy_set_header X-Forwarded-Prefix /analytics;
-              proxy_pass $$upstream;
-          }
-          location /audit_log/ {
-              set $$upstream http://audit-log:80;
-              proxy_set_header X-Forwarded-Prefix /audit_log;
-              proxy_pass $$upstream;
-          }
-          location /scheduler/ {
-              set $$upstream http://scheduler:80;
-              proxy_set_header X-Forwarded-Prefix /scheduler;
-              proxy_pass $$upstream;
-          }
-
-          # UI — catch-all, must stay last
-          location / {
-              set $$upstream http://ui:3000;
-              proxy_http_version 1.1;
-              proxy_set_header Upgrade $$http_upgrade;
-              proxy_set_header Connection $$connection_upgrade;
-              proxy_pass $$upstream;
-          }
-      }
-
-      # --- alerts: webhooks, straight to alert-listener -----------------------
-      server {
-          listen 8081;
-          client_max_body_size 10m;
-          resolver 127.0.0.11 valid=10s;
-          resolver_timeout 5s;
-
-          proxy_set_header Host $$host;
-          proxy_set_header X-Real-IP $$remote_addr;
-          proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $$scheme;
-
-          location / {
-              set $$upstream http://alert-listener:80;
-              proxy_pass $$upstream;
-          }
-      }
-
-      # --- plugins: third-party callbacks. Only the inbound path is published;
-      # the plugin admin API stays on the app port behind /plugin_management. --
-      server {
-          listen 8082;
-          client_max_body_size 10m;
-          resolver 127.0.0.11 valid=10s;
-          resolver_timeout 5s;
-
-          proxy_set_header Host $$host;
-          proxy_set_header X-Real-IP $$remote_addr;
-          proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $$scheme;
-
-          location /api/interface {
-              set $$upstream http://plugin-management:80;
-              proxy_pass $$upstream;
-          }
-          location / {
-              return 404;
-          }
-      }
-
-      # --- api: service accounts (and /mcp when enabled) ----------------------
-      server {
-          listen 8083;
-          client_max_body_size 10m;
-          resolver 127.0.0.11 valid=10s;
-          resolver_timeout 5s;
-
-          proxy_set_header Host $$host;
-          proxy_set_header X-Real-IP $$remote_addr;
-          proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $$scheme;
-          proxy_http_version 1.1;
-          proxy_read_timeout 60s;
-
-          location / {
-              set $$upstream http://api:80;
-              proxy_pass $$upstream;
-          }
-      }

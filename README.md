@@ -30,7 +30,6 @@ configuration as the Helm chart — on one machine with Docker Compose.
 ## Quick start
 
 ```bash
-docker login <registry hostname>
 cp .env.example .env
 docker compose up -d
 ```
@@ -47,14 +46,6 @@ organisation's Owner.
 docker compose ps -a       # everything should be running; db-migrator and secrets-init exit 0
 docker compose logs -f     # or name a service: docker compose logs -f application-management
 ```
-
-### Images
-
-Images are `<IRMY_REGISTRY>/<repository>:<tag>`, with the registry
-`docker.io/irmy` by default. The tags in `compose.yaml` are the **current dev
-builds**; to pin a release, set the `*_TAG` variables in `.env`. If your registry
-needs credentials, `docker login <registry>` first. To use a mirror or a private
-registry, set `IRMY_REGISTRY`.
 
 ### Services crash with exit code 132
 
@@ -80,7 +71,7 @@ which of them this stack runs for you:
 |---|---|---|
 | `postgres` | PostgreSQL 17 | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` |
 | `rabbitmq` | RabbitMQ 4 | `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_VHOST`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD` |
-| `redis` | Redis 7.4, no authentication | `REDIS_HOST`, `REDIS_PORT`, and `REDIS_USER` / `REDIS_PASSWORD` if it has authentication |
+| `redis` | Valkey 9.2 (Redis-compatible), no authentication | `REDIS_HOST`, `REDIS_PORT`, and `REDIS_USER` / `REDIS_PASSWORD` if it has authentication |
 
 Any combination works, for example `COMPOSE_PROFILES=redis` to use your own
 PostgreSQL and RabbitMQ. Versions IRMy needs: PostgreSQL 16+ (the database must
@@ -97,39 +88,58 @@ time their data volume is created.
 
 ## How you reach it
 
-Four ports are published, on **this machine only** by default:
+One port is enough, as with the chart's one host: everything is served on
+port `8080` (on **this machine only** by default), each part under its own path:
 
-| Port | What | Chart equivalent |
+| Path | What | Reached by |
 |---|---|---|
-| `8080` | The UI and every backend API under its prefix (`/application_management/`, …) | `appHost` |
-| `8081` | Webhooks from monitoring systems (alert-listener) | `alertsHost` |
-| `8082` | Plugin callbacks — OAuth redirects, incoming webhooks (only `/api/interface`) | `pluginsHost` |
-| `8083` | API for service accounts (CI, scripts, Terraform), and `/mcp` | `apiHost` |
+| `/` | The UI and every backend API under its prefix (`/application_management/`, …) | Your users |
+| `/alert_listener/` | Webhooks: `http://<app>/alert_listener/alerts/<connection id>` | Your monitoring tools |
+| `/api/interface/` | Plugin callbacks — OAuth redirects, incoming webhooks | Third-party services |
+| `/public-api/` | API for service accounts (CI, scripts, Terraform), and `/public-api/mcp` | Automation, AI assistants |
 
-The bundled RabbitMQ management UI is on `127.0.0.1:15672`.
+Plugin callbacks on the app port are served sandboxed
+(`Content-Security-Policy: sandbox`): a plugin page cannot run scripts on the
+UI's origin. The bundled RabbitMQ management UI is on `127.0.0.1:15672`.
 
 To use IRMy from another machine, or to receive webhooks, set in `.env`:
 
 ```bash
 BIND_ADDRESS=0.0.0.0
 APP_HOST=irmy.example.com:8080          # as host[:port], no scheme
-ALERTS_HOST=irmy.example.com:8081
-PLUGINS_HOST=irmy.example.com:8082
 ```
 
-`*_HOST` is only what IRMy shows and builds links from (the webhook URL to copy,
-plugin callback URLs, links in notifications): it does not change where anything
-listens. It has to be the address people actually use. Plugins that call back
-from the internet (Slack, Jira, …) need `PLUGINS_HOST` to be reachable from there.
+`APP_HOST` is only what IRMy shows and builds links from (the webhook URL to
+copy, plugin callback URLs, links in notifications): it does not change where
+anything listens. It has to be the address people actually use. Plugins that
+call back from the internet (Slack, Jira, …) need it reachable from there.
 
-There is no TLS. To serve HTTPS, put your own reverse proxy in front of the four
-ports and set `EXTERNAL_PROTOCOL=https`.
+### A port of its own
+
+Like a part with a host of its own in the chart, webhooks, plugin callbacks and
+the API can each be given a port of their own — for example to expose only the
+plugin callbacks to the internet while the UI stays internal:
+
+| Port | What | Set in `.env` |
+|---|---|---|
+| `8081` | Webhooks, at `/` | `ALERTS_HOST` |
+| `8082` | Plugin callbacks, only `/api/interface/` | `PLUGINS_HOST` |
+| `8083` | API for service accounts at `/`, and `/mcp` | `API_HOST` |
+
+Setting a part's `*_HOST` (as host[:port], the address its port is reached on)
+moves the part to its port: it is no longer served on the app port, and IRMy
+shows and builds that part's URLs from it. Until then the port answers 404. The
+ports are changed with `PORT_ALERTS`, `PORT_PLUGINS` and `PORT_API`.
+
+There is no TLS. To serve HTTPS, put your own reverse proxy in front of the
+ports and set `EXTERNAL_PROTOCOL=https`; the proxy passes on its
+`X-Forwarded-Proto`.
 
 ## Operating
 
 ```bash
 docker compose up -d                      # start / apply .env changes
-docker compose pull && docker compose up -d   # new image tags: migrations run first
+git pull && docker compose up -d          # new release: new images, migrations run first
 docker compose down                       # stop; data stays in the volumes
 docker compose down -v                    # stop and DELETE all data and secrets
 ```
@@ -164,7 +174,7 @@ default: nothing is deleted.
 ### MCP server
 
 `API_MCP_ENABLED=true` turns on the read-only MCP endpoint at
-`http://localhost:8083/mcp`, for AI assistants authenticated with a service
+`http://localhost:8080/public-api/mcp` (or `/mcp` on the API's own port), for AI assistants authenticated with a service
 account key. Off by default: with it, IRMy data reaches the AI model provider of
 whoever connects.
 
@@ -181,6 +191,7 @@ should do.
 | `compose.yaml` | The stack. Mirrors the chart: same services, config keys and per-service secrets |
 | `.env.example` | Every setting, documented. Copy to `.env` |
 | `secrets-init.sh` | Creates the secrets (run by the `secrets-init` service) |
+| `.gitattributes` | Keeps LF line endings on every OS |
 
 Each service is named as in the chart (`user-management`, `application-management`,
 …). `proxy` (nginx) routes the UI and the backend APIs; `db-migrator` replaces the

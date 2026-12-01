@@ -1,0 +1,4 @@
+# Keep LF in the working copy on every OS. Git for Windows converts text files
+# to CRLF by default (core.autocrlf=true); secrets-init.sh is run by /bin/sh in
+# a Linux container, which reads each \r as part of the command and fails.
+* text=auto eol=lf
