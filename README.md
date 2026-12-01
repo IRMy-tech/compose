@@ -13,7 +13,7 @@
 > - **No TLS.** Plain HTTP on the ports below.
 > - **Upgrades are not rehearsed** on this setup.
 >
-> For production use the [Helm chart](../helm) with your own, properly operated
+> For production use the [Helm chart](https://github.com/IRMy-tech/helm/pkgs/container/charts%2Firmy) with your own, properly operated
 > PostgreSQL and RabbitMQ.
 
 [IRMy](https://irmy.tech) is an open-source, self-hosted incident response

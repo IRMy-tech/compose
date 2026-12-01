@@ -5,8 +5,9 @@
 #
 # One replica of everything, no high availability, no backups, no TLS, and
 # optional bundled PostgreSQL / RabbitMQ / Redis that are not tuned or hardened.
-# For anything beyond trying IRMy out, use the Helm chart (../helm) with your
-# own PostgreSQL and RabbitMQ. See README.md.
+# For anything beyond trying IRMy out, use the Helm chart with your own
+# PostgreSQL and RabbitMQ: https://github.com/IRMy-tech/helm/pkgs/container/charts%2Firmy
+# See README.md.
 #
 # Mirrors the Helm chart: same services, same images, same config keys, same
 # secrets per service. Settings live in .env (copy .env.example); nothing here
